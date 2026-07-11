@@ -1,0 +1,644 @@
+# Online Hospital Appointment & Queue Management System - Complete Code
+
+## FULL INTEGRATED CODEBASE
+
+```typescript
+// ============================================
+// DATABASE SCHEMA (drizzle/schema.ts)
+// ============================================
+
+import {
+  int,
+  mysqlEnum,
+  mysqlTable,
+  text,
+  timestamp,
+  varchar,
+  decimal,
+  boolean,
+} from "drizzle-orm/mysql-core";
+
+export const users = mysqlTable("users", {
+  id: int("id").autoincrement().primaryKey(),
+  openId: varchar("openId", { length: 64 }).notNull().unique(),
+  name: text("name"),
+  email: varchar("email", { length: 320 }),
+  loginMethod: varchar("loginMethod", { length: 64 }),
+  role: mysqlEnum("role", ["user", "admin", "doctor", "patient"]).default("patient").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull(),
+});
+
+export const departments = mysqlTable("departments", {
+  id: int("id").autoincrement().primaryKey(),
+  name: varchar("name", { length: 255 }).notNull(),
+  description: text("description"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export const doctors = mysqlTable("doctors", {
+  id: int("id").autoincrement().primaryKey(),
+  userId: int("userId").notNull(),
+  departmentId: int("departmentId").notNull(),
+  specialization: varchar("specialization", { length: 255 }).notNull(),
+  licenseNumber: varchar("licenseNumber", { length: 100 }),
+  bio: text("bio"),
+  consultationFee: decimal("consultationFee", { precision: 10, scale: 2 }),
+  profileImage: varchar("profileImage", { length: 500 }),
+  isActive: boolean("isActive").default(true).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export const doctorAvailability = mysqlTable("doctor_availability", {
+  id: int("id").autoincrement().primaryKey(),
+  doctorId: int("doctorId").notNull(),
+  dayOfWeek: int("dayOfWeek").notNull(),
+  startTime: varchar("startTime", { length: 5 }).notNull(),
+  endTime: varchar("endTime", { length: 5 }).notNull(),
+  slotDurationMinutes: int("slotDurationMinutes").default(30).notNull(),
+});
+
+export const appointments = mysqlTable("appointments", {
+  id: int("id").autoincrement().primaryKey(),
+  patientId: int("patientId").notNull(),
+  doctorId: int("doctorId").notNull(),
+  departmentId: int("departmentId").notNull(),
+  appointmentDateTime: timestamp("appointmentDateTime").notNull(),
+  status: mysqlEnum("status", [
+    "Pending",
+    "Confirmed",
+    "In Queue",
+    "Completed",
+    "Cancelled",
+    "No-Show",
+  ]).default("Pending").notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export const queueEntries = mysqlTable("queue_entries", {
+  id: int("id").autoincrement().primaryKey(),
+  appointmentId: int("appointmentId").notNull(),
+  doctorId: int("doctorId").notNull(),
+  position: int("position").notNull(),
+  estimatedWaitTime: int("estimatedWaitTime").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export const notifications = mysqlTable("notifications", {
+  id: int("id").autoincrement().primaryKey(),
+  userId: int("userId").notNull(),
+  type: varchar("type", { length: 100 }).notNull(),
+  message: text("message").notNull(),
+  relatedAppointmentId: int("relatedAppointmentId"),
+  isRead: boolean("isRead").default(false).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export const patientProfiles = mysqlTable("patient_profiles", {
+  id: int("id").autoincrement().primaryKey(),
+  userId: int("userId").notNull(),
+  phone: varchar("phone", { length: 20 }),
+  dateOfBirth: timestamp("dateOfBirth"),
+  gender: varchar("gender", { length: 20 }),
+  address: text("address"),
+  medicalHistory: text("medicalHistory"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type User = typeof users.$inferSelect;
+export type Doctor = typeof doctors.$inferSelect;
+export type Appointment = typeof appointments.$inferSelect;
+export type Department = typeof departments.$inferSelect;
+export type QueueEntry = typeof queueEntries.$inferSelect;
+export type Notification = typeof notifications.$inferSelect;
+
+
+// ============================================
+// BACKEND - DATABASE QUERIES (server/db.ts)
+// ============================================
+
+import { eq, and, gte, lte } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/mysql2";
+import { InsertUser, users, doctors, appointments, departments, queueEntries, notifications, doctorAvailability, patientProfiles } from "../drizzle/schema";
+import { ENV } from './_core/env';
+
+let _db: ReturnType<typeof drizzle> | null = null;
+
+export async function getDb() {
+  if (!_db && process.env.DATABASE_URL) {
+    try {
+      _db = drizzle(process.env.DATABASE_URL);
+    } catch (error) {
+      console.warn("[Database] Failed to connect:", error);
+      _db = null;
+    }
+  }
+  return _db;
+}
+
+export async function upsertUser(user: InsertUser): Promise<void> {
+  if (!user.openId) {
+    throw new Error("User openId is required for upsert");
+  }
+
+  const db = await getDb();
+  if (!db) {
+    console.warn("[Database] Cannot upsert user: database not available");
+    return;
+  }
+
+  try {
+    const values: InsertUser = {
+      openId: user.openId,
+    };
+    const updateSet: Record<string, unknown> = {};
+
+    const textFields = ["name", "email", "loginMethod"] as const;
+    type TextField = (typeof textFields)[number];
+
+    const assignNullable = (field: TextField) => {
+      const value = user[field];
+      if (value === undefined) return;
+      const normalized = value ?? null;
+      values[field] = normalized;
+      updateSet[field] = normalized;
+    };
+
+    textFields.forEach(assignNullable);
+
+    if (user.lastSignedIn !== undefined) {
+      values.lastSignedIn = user.lastSignedIn;
+      updateSet.lastSignedIn = user.lastSignedIn;
+    }
+    if (user.role !== undefined) {
+      values.role = user.role;
+      updateSet.role = user.role;
+    } else if (user.openId === ENV.ownerOpenId) {
+      values.role = 'admin';
+      updateSet.role = 'admin';
+    }
+
+    if (!values.lastSignedIn) {
+      values.lastSignedIn = new Date();
+    }
+
+    if (Object.keys(updateSet).length === 0) {
+      updateSet.lastSignedIn = new Date();
+    }
+
+    await db.insert(users).values(values).onDuplicateKeyUpdate({
+      set: updateSet,
+    });
+  } catch (error) {
+    console.error("[Database] Failed to upsert user:", error);
+    throw error;
+  }
+}
+
+export async function getUserByOpenId(openId: string) {
+  const db = await getDb();
+  if (!db) {
+    console.warn("[Database] Cannot get user: database not available");
+    return undefined;
+  }
+
+  const result = await db.select().from(users).where(eq(users.openId, openId)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+// Doctor queries
+export async function getDoctors() {
+  const db = await getDb();
+  if (!db) return [];
+  return db.query.doctors.findMany();
+}
+
+export async function getDoctorById(id: number) {
+  const db = await getDb();
+  if (!db) return null;
+  return db.query.doctors.findFirst({
+    where: eq(doctors.id, id),
+  });
+}
+
+export async function getDoctorsByDepartment(departmentId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.query.doctors.findMany({
+    where: eq(doctors.departmentId, departmentId),
+  });
+}
+
+export async function getDoctorAvailability(doctorId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.query.doctorAvailability.findMany({
+    where: eq(doctorAvailability.doctorId, doctorId),
+  });
+}
+
+// Appointment queries
+export async function getAppointmentsByPatient(patientId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.query.appointments.findMany({
+    where: eq(appointments.patientId, patientId),
+  });
+}
+
+export async function getDoctorAppointments(doctorId: number, date: Date) {
+  const db = await getDb();
+  if (!db) return [];
+
+  const startOfDay = new Date(date);
+  startOfDay.setHours(0, 0, 0, 0);
+  const endOfDay = new Date(date);
+  endOfDay.setHours(23, 59, 59, 999);
+
+  return db.query.appointments.findMany({
+    where: and(
+      eq(appointments.doctorId, doctorId),
+      gte(appointments.appointmentDateTime, startOfDay),
+      lte(appointments.appointmentDateTime, endOfDay)
+    ),
+  });
+}
+
+// Queue queries
+export async function getQueuePosition(appointmentId: number) {
+  const db = await getDb();
+  if (!db) return null;
+  return db.query.queueEntries.findFirst({
+    where: eq(queueEntries.appointmentId, appointmentId),
+  });
+}
+
+export async function getDoctorQueue(doctorId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.query.queueEntries.findMany({
+    where: eq(queueEntries.doctorId, doctorId),
+  });
+}
+
+// Notification queries
+export async function getUserNotifications(userId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.query.notifications.findMany({
+    where: eq(notifications.userId, userId),
+  });
+}
+
+export async function getUnreadNotificationCount(userId: number) {
+  const db = await getDb();
+  if (!db) return 0;
+  const result = await db.query.notifications.findMany({
+    where: and(
+      eq(notifications.userId, userId),
+      eq(notifications.isRead, false)
+    ),
+  });
+  return result.length;
+}
+
+
+// ============================================
+// BACKEND - tRPC ROUTERS (server/routers.ts)
+// ============================================
+
+import { z } from "zod";
+import { publicProcedure, protectedProcedure, router, adminProcedure } from "./_core/trpc";
+import { getDb, getDoctors, getDoctorById, getDoctorsByDepartment, getDoctorAvailability, getAppointmentsByPatient, getDoctorAppointments, getQueuePosition, getDoctorQueue, getUserNotifications, getUnreadNotificationCount } from "./db";
+import { TRPCError } from "@trpc/server";
+import { eq } from "drizzle-orm";
+import { appointments, doctors, departments, queueEntries, notifications, patientProfiles } from "../drizzle/schema";
+
+export const appRouter = router({
+  system: router({
+    health: publicProcedure.query(() => ({ status: "ok" })),
+  }),
+
+  auth: router({
+    me: publicProcedure.query(async (opts) => opts.ctx.user),
+    logout: publicProcedure.mutation(({ ctx }) => {
+      const cookieOptions = getSessionCookieOptions(ctx.req);
+      ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
+      return { success: true } as const;
+    }),
+  }),
+
+  doctor: router({
+    list: publicProcedure.query(async () => getDoctors()),
+
+    getById: publicProcedure
+      .input(z.object({ id: z.number() }))
+      .query(async ({ input }) => getDoctorById(input.id)),
+
+    getByDepartment: publicProcedure
+      .input(z.object({ departmentId: z.number() }))
+      .query(async ({ input }) => getDoctorsByDepartment(input.departmentId)),
+
+    getAvailability: publicProcedure
+      .input(z.object({ doctorId: z.number() }))
+      .query(async ({ input }) => getDoctorAvailability(input.doctorId)),
+
+    create: adminProcedure
+      .input(
+        z.object({
+          userId: z.number(),
+          departmentId: z.number(),
+          specialization: z.string(),
+          licenseNumber: z.string().optional(),
+          bio: z.string().optional(),
+        })
+      )
+      .mutation(async ({ input }) => {
+        const db = await getDb();
+        if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+
+        const result = await db.insert(doctors).values({
+          userId: input.userId,
+          departmentId: input.departmentId,
+          specialization: input.specialization,
+          licenseNumber: input.licenseNumber,
+          bio: input.bio,
+          isActive: true,
+          consultationFee: 0,
+          profileImage: null,
+        });
+
+        return { success: true, id: result[0].insertId };
+      }),
+  }),
+
+  department: router({
+    list: publicProcedure.query(async () => {
+      const db = await getDb();
+      if (!db) return [];
+      return db.query.departments.findMany();
+    }),
+
+    getById: publicProcedure
+      .input(z.object({ id: z.number() }))
+      .query(async ({ input }) => {
+        const db = await getDb();
+        if (!db) return null;
+        return db.query.departments.findFirst({
+          where: eq(departments.id, input.id),
+        });
+      }),
+  }),
+
+  appointment: router({
+    create: protectedProcedure
+      .input(
+        z.object({
+          doctorId: z.number(),
+          departmentId: z.number(),
+          appointmentDateTime: z.date(),
+          notes: z.string().optional(),
+        })
+      )
+      .mutation(async ({ input, ctx }) => {
+        const db = await getDb();
+        if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+
+        const result = await db.insert(appointments).values({
+          patientId: ctx.user.id,
+          doctorId: input.doctorId,
+          departmentId: input.departmentId,
+          appointmentDateTime: input.appointmentDateTime,
+          status: "Pending",
+          notes: input.notes,
+        });
+
+        await db.insert(notifications).values({
+          userId: ctx.user.id,
+          type: "appointment_booked",
+          message: "Your appointment has been booked successfully",
+          relatedAppointmentId: result[0].insertId,
+          isRead: false,
+        });
+
+        return { success: true, appointmentId: result[0].insertId };
+      }),
+
+    list: protectedProcedure.query(async ({ ctx }) => {
+      return getAppointmentsByPatient(ctx.user.id);
+    }),
+
+    getDoctorAppointments: protectedProcedure
+      .input(z.object({ date: z.date() }))
+      .query(async ({ input, ctx }) => {
+        const db = await getDb();
+        if (!db) return [];
+
+        const doctor = await db.query.doctors.findFirst({
+          where: eq(doctors.userId, ctx.user.id),
+        });
+
+        if (!doctor) return [];
+        return getDoctorAppointments(doctor.id, input.date);
+      }),
+
+    updateStatus: protectedProcedure
+      .input(z.object({ appointmentId: z.number(), status: z.string() }))
+      .mutation(async ({ input }) => {
+        const db = await getDb();
+        if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+
+        await db
+          .update(appointments)
+          .set({ status: input.status })
+          .where(eq(appointments.id, input.appointmentId));
+
+        return { success: true };
+      }),
+
+    markSeen: protectedProcedure
+      .input(z.object({ appointmentId: z.number() }))
+      .mutation(async ({ input }) => {
+        const db = await getDb();
+        if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+
+        await db
+          .update(appointments)
+          .set({ status: "Completed" })
+          .where(eq(appointments.id, input.appointmentId));
+
+        return { success: true };
+      }),
+
+    markNoShow: protectedProcedure
+      .input(z.object({ appointmentId: z.number() }))
+      .mutation(async ({ input }) => {
+        const db = await getDb();
+        if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+
+        await db
+          .update(appointments)
+          .set({ status: "No-Show" })
+          .where(eq(appointments.id, input.appointmentId));
+
+        return { success: true };
+      }),
+
+    cancel: protectedProcedure
+      .input(z.object({ appointmentId: z.number() }))
+      .mutation(async ({ input }) => {
+        const db = await getDb();
+        if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+
+        await db
+          .update(appointments)
+          .set({ status: "Cancelled" })
+          .where(eq(appointments.id, input.appointmentId));
+
+        return { success: true };
+      }),
+  }),
+
+  queue: router({
+    getPosition: protectedProcedure
+      .input(z.object({ appointmentId: z.number() }))
+      .query(async ({ input }) => getQueuePosition(input.appointmentId)),
+
+    getDoctorQueue: protectedProcedure
+      .input(z.object({ doctorId: z.number() }))
+      .query(async ({ input }) => getDoctorQueue(input.doctorId)),
+
+    create: protectedProcedure
+      .input(z.object({ appointmentId: z.number(), doctorId: z.number() }))
+      .mutation(async ({ input }) => {
+        const db = await getDb();
+        if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+
+        const result = await db.insert(queueEntries).values({
+          appointmentId: input.appointmentId,
+          doctorId: input.doctorId,
+          position: 1,
+          estimatedWaitTime: 0,
+        });
+
+        return { success: true, queueId: result[0].insertId };
+      }),
+  }),
+
+  notification: router({
+    list: protectedProcedure.query(async ({ ctx }) => {
+      return getUserNotifications(ctx.user.id);
+    }),
+
+    unread: protectedProcedure.query(async ({ ctx }) => {
+      return getUnreadNotificationCount(ctx.user.id);
+    }),
+
+    markRead: protectedProcedure
+      .input(z.object({ notificationId: z.number() }))
+      .mutation(async ({ input }) => {
+        const db = await getDb();
+        if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+
+        await db
+          .update(notifications)
+          .set({ isRead: true })
+          .where(eq(notifications.id, input.notificationId));
+
+        return { success: true };
+      }),
+  }),
+
+  admin: router({
+    getStatistics: adminProcedure.query(async () => {
+      const db = await getDb();
+      if (!db) return { doctors: 0, departments: 0, appointments: 0 };
+
+      const doctorCount = await db.query.doctors.findMany();
+      const deptCount = await db.query.departments.findMany();
+      const aptCount = await db.query.appointments.findMany();
+
+      return {
+        doctors: doctorCount.length,
+        departments: deptCount.length,
+        appointments: aptCount.length,
+      };
+    }),
+  }),
+});
+
+export type AppRouter = typeof appRouter;
+
+
+// ============================================
+// FRONTEND - MAIN APP (client/src/App.tsx)
+// ============================================
+
+import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import NotFound from "@/pages/NotFound";
+import { Route, Switch } from "wouter";
+import ErrorBoundary from "./components/ErrorBoundary";
+import { ThemeProvider } from "./contexts/ThemeContext";
+import Home from "./pages/Home";
+import { useAuth } from "@/_core/hooks/useAuth";
+import DashboardLayout from "./components/DashboardLayout";
+import PatientDashboard from "./pages/PatientDashboard";
+import DoctorDirectory from "./pages/DoctorDirectory";
+import BookAppointment from "./pages/BookAppointment";
+import DoctorDashboard from "./pages/DoctorDashboard";
+import AdminDashboard from "./pages/AdminDashboard";
+import { Spinner } from "@/components/ui/spinner";
+
+interface ProtectedRouteProps {
+  component: React.ComponentType;
+  requiredRole?: "patient" | "doctor" | "admin";
+}
+
+function ProtectedRoute({ component: Component, requiredRole }: ProtectedRouteProps) {
+  const { user, loading } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen">
+        <Spinner />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <NotFound />;
+  }
+
+  if (requiredRole && user.role !== requiredRole) {
+    return <NotFound />;
+  }
+
+  return <Component />;
+}
+
+function Router() {
+  const { user, loading, isAuthenticated } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen">
+        <Spinner />
+      </div>
+    );
+  }
+
+  return (
+    <Switch>
+      <Route path="/" component={Home} />
+
+      {isAuthenticated && user?.role === "patient" && (
+        <>
+          <Route path="/patient-dashboard">
+            {() => (
+              <DashboardLayout>
+                <ProtectedRoute component={PatientDashboard} requiredRole="patie
